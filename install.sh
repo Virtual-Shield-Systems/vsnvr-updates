@@ -202,7 +202,7 @@ UPDATE_URL_DEFAULT="https://raw.githubusercontent.com/Virtual-Shield-Systems/vsn
 # is the recommended trust anchor for a signed public release. Whatever we pull is
 # retagged to COMPOSE_IMAGE_REF below, so the extracted compose/unit/attester and
 # the running container all come from ONE image.
-VS_NVR_IMAGE="${VS_NVR_IMAGE:-ghcr.io/virtual-shield-systems/vs-nvr@sha256:ba1142c16cbe55a51f50a333e035b4609f391ba683d9cfb548f10aebf6d443d9}"
+VS_NVR_IMAGE="${VS_NVR_IMAGE:-ghcr.io/virtual-shield-systems/vs-nvr@sha256:93389e6af1df6b2e7556475979150f11819e69e64d535ac9d2a1396729c6e05d}"
 # The reference the bundled docker-compose.yml names; the pulled image is retagged
 # to this so `docker compose` uses exactly the image we extracted from (rather than
 # a second `docker compose pull` that could fetch a newer :latest).
@@ -211,13 +211,13 @@ COMPOSE_IMAGE_REF="ghcr.io/virtual-shield-systems/vs-nvr:latest"
 # The AI-detection sidecar image (amd64-only). Same pull+verify+retag treatment as
 # the main image so the whole bundle is pinned coherently. When pinning digests, pin
 # this one from the same release as VS_NVR_IMAGE; nothing checks the pairing.
-VS_NVR_AIDETECT_IMAGE="${VS_NVR_AIDETECT_IMAGE:-ghcr.io/virtual-shield-systems/vs-nvr-aidetect@sha256:dcf1e1634dfb9f16ceda121fb0fcc27ac6db42b52333fde366871695407e22c5}"
+VS_NVR_AIDETECT_IMAGE="${VS_NVR_AIDETECT_IMAGE:-ghcr.io/virtual-shield-systems/vs-nvr-aidetect@sha256:2edc8093f1eee861b05ac436ca73b4f3e94c89e762109f599645f150fbfad6d9}"
 COMPOSE_AIDETECT_IMAGE_REF="ghcr.io/virtual-shield-systems/vs-nvr-aidetect:latest"
 
 # The media-plane sidecar image — the WAN-facing WebRTC data-channel peer that
 # carries remote playback (docs/media-plane.md). Same pull+verify+retag
 # treatment, and like the others a signed release bakes the paired digest here.
-VS_NVR_MEDIADC_IMAGE="${VS_NVR_MEDIADC_IMAGE:-ghcr.io/virtual-shield-systems/vs-nvr-mediadc@sha256:6511a365b778329f4bd73921d6b82d73187eceb12332c02542a05b296bf263cc}"
+VS_NVR_MEDIADC_IMAGE="${VS_NVR_MEDIADC_IMAGE:-ghcr.io/virtual-shield-systems/vs-nvr-mediadc@sha256:ea0eac77099f730484ca4cba144e8c24ff79cc36c9ad135f6334dd0f29b1f95b}"
 COMPOSE_MEDIADC_IMAGE_REF="ghcr.io/virtual-shield-systems/vs-nvr-mediadc:latest"
 # Fixed in docker-compose.yml: the sidecar advertises this port as its ICE host
 # candidate, so host and container sides must match. Reported in the closing notes.
@@ -1246,7 +1246,8 @@ env_value() {
 
 # ── Install manifest: records ONLY what THIS installer changes on the host ──
 # uninstall.sh reverses exactly these records and nothing else. Fresh install only
-# (a re-run keeps the original), written as each change succeeds. A caller may
+# (a re-run keeps the original, adding only the self-bind it makes), written as
+# each change succeeds. A caller may
 # have seeded it with its own changes (setup-nvr.sh's recording drive), so it is
 # appended to, never truncated. A fresh install always writes one, so one with no
 # records tells uninstall.sh there is nothing to reverse.
@@ -1271,6 +1272,15 @@ manifest_add() { # manifest_add RECORD — append one verbatim record (fresh ins
   sync -f "$MANIFEST_FILE"
 }
 manifest_has() { grep -qxF "$1" "$MANIFEST_FILE" 2>/dev/null; }
+# manifest_claim RECORD — record a change this run made, unless recorded. A re-run
+# appends to the manifest the install already has and never starts one.
+manifest_claim() {
+  manifest_has "$1" && return 0
+  [ "$RERUN" = true ] || { manifest_add "$1"; return 0; }
+  [ -f "$MANIFEST_FILE" ] || return 0
+  printf '%s\n' "$1" >> "$MANIFEST_FILE"
+  sync -f "$MANIFEST_FILE"
+}
 
 MOUNT_PLAN=none          # none = already mounted / rerun / no drive; mount = picker mounts; adopt = re-claim an existing VS NVR mount; setup = the RAID helper sets up the plan
 SELECTED_DEV=""; SELECTED_UUID=""; SELECTED_FSTYPE=""
@@ -1724,39 +1734,63 @@ docker tag "$MEDIADC_IMAGE_ID" "$COMPOSE_MEDIADC_IMAGE_REF"
 # Bind the PARENT with rshared so a drive remount propagates into the running
 # container. systemd already makes / shared and children inherit it, so a
 # self-bind onto an already-shared parent double-mounts — self-bind only when the
-# propagation is missing, and drop a stale installer-owned self-bind otherwise.
-step "Preparing $RECORDING_PATH for drive recovery"
-mkdir -p "$MOUNT_PATH"
-FSTAB_LINE="$RECORDING_PATH $RECORDING_PATH none bind,rshared 0 0"
-if findmnt -no PROPAGATION --target "$RECORDING_PATH" 2>/dev/null | grep -q shared; then
-  if grep -qxF "$FSTAB_LINE" /etc/fstab 2>/dev/null; then
-    # awk (not grep -v): filtering out every line still exits 0, while a real read
-    # error exits non-zero so the && skips mv and never truncates fstab.
-    awk -v drop="$FSTAB_LINE" '$0 != drop' /etc/fstab > /etc/fstab.vsnvr.tmp && mv /etc/fstab.vsnvr.tmp /etc/fstab
-    log "Removed a stale self-bind of $RECORDING_PATH (parent already propagates shared)"
+# propagation is missing, and otherwise drop a self-bind line the manifest shows
+# this install did not create and restore one it did.
+bind_recording_parent() {
+  step "Preparing $RECORDING_PATH for drive recovery"
+  mkdir -p "$MOUNT_PATH"
+  local FSTAB_LINE="$RECORDING_PATH $RECORDING_PATH none bind,rshared 0 0"
+  if findmnt -no PROPAGATION --target "$RECORDING_PATH" 2>/dev/null | grep -q shared; then
+    if ! grep -qxF "$FSTAB_LINE" /etc/fstab 2>/dev/null; then
+      if manifest_has "CREATED_SELFBIND=$RECORDING_PATH"; then
+        # An older installer's re-run dropped our line while our self-bind kept the
+        # path shared; without it the next boot is private.
+        array_append /etc/fstab "$FSTAB_LINE"
+        manifest_claim "FSTAB_LINE=$FSTAB_LINE"
+        log "Restored the installer's self-bind of $RECORDING_PATH to /etc/fstab"
+      else
+        log "$RECORDING_PATH already propagates shared"
+      fi
+    elif manifest_has "CREATED_SELFBIND=$RECORDING_PATH"; then
+      # After a reboot our own self-bind is what makes it shared; dropping it would
+      # leave the next boot private.
+      log "$RECORDING_PATH propagates shared through the installer's self-bind"
+    elif [ "$RERUN" = true ] && [ ! -f "$MANIFEST_FILE" ]; then
+      # With no manifest a re-run can't tell whether its own self-bind is what
+      # makes the parent shared, and dropping it would leave the next boot private.
+      log "Kept the self-bind of $RECORDING_PATH in /etc/fstab (no install manifest records who made it)"
+    else
+      # awk (not grep -v): filtering out every line still exits 0, while a real read
+      # error exits non-zero so the && skips mv and never truncates fstab.
+      awk -v drop="$FSTAB_LINE" '$0 != drop' /etc/fstab > /etc/fstab.vsnvr.tmp && mv /etc/fstab.vsnvr.tmp /etc/fstab
+      log "Removed a stale self-bind of $RECORDING_PATH (parent already propagates shared)"
+    fi
+  elif mountpoint -q "$RECORDING_PATH"; then
+    # The parent is itself a separate mount and does not propagate shared. rshared
+    # cannot be persisted for it without editing the user's own fstab entry (which
+    # the non-destructive contract forbids), and a self-bind line would collide with
+    # that mount at boot. Refuse rather than write a fstab entry that breaks boot.
+    abort "$RECORDING_PATH is itself a separate mounted filesystem that does not propagate shared. Mount the recording drive under a plain directory (e.g. $RECORDING_MOUNT_DEFAULT), not nested under another mount, then re-run."
   else
-    log "$RECORDING_PATH already propagates shared"
+    mount --bind "$RECORDING_PATH" "$RECORDING_PATH"
+    if ! mount --make-rshared "$RECORDING_PATH"; then
+      umount "$RECORDING_PATH" || abort "Could not make $RECORDING_PATH propagate shared, and the installer's bind of it is still mounted. Run 'umount $RECORDING_PATH' once nothing is using it, then re-run."
+      abort "Could not make $RECORDING_PATH propagate shared."
+    fi
+    # The installer created this self-bind, so uninstall.sh may remove it (the
+    # "already shared" branch above creates nothing and records nothing). Record the
+    # fstab line ONLY when we append it, so a pre-existing identical line is never
+    # claimed for removal. Both are recorded before the append, so a run cut short
+    # leaves a recorded self-bind whose line a re-run restores.
+    manifest_claim "CREATED_SELFBIND=$RECORDING_PATH"
+    if ! grep -qxF "$FSTAB_LINE" /etc/fstab 2>/dev/null; then
+      manifest_claim "FSTAB_LINE=$FSTAB_LINE"
+      printf '%s\n' "$FSTAB_LINE" >> /etc/fstab
+    fi
+    log "Established rshared self-bind on $RECORDING_PATH (persisted to /etc/fstab)"
   fi
-elif mountpoint -q "$RECORDING_PATH"; then
-  # The parent is itself a separate mount and does not propagate shared. rshared
-  # cannot be persisted for it without editing the user's own fstab entry (which
-  # the non-destructive contract forbids), and a self-bind line would collide with
-  # that mount at boot. Refuse rather than write a fstab entry that breaks boot.
-  abort "$RECORDING_PATH is itself a separate mounted filesystem that does not propagate shared. Mount the recording drive under a plain directory (e.g. $RECORDING_MOUNT_DEFAULT), not nested under another mount, then re-run."
-else
-  mount --bind "$RECORDING_PATH" "$RECORDING_PATH"
-  mount --make-rshared "$RECORDING_PATH"
-  # The installer created this self-bind, so uninstall.sh may remove it (the
-  # "already shared" branch above creates nothing and records nothing). Record the
-  # fstab line ONLY when we actually append it, so a pre-existing identical line is
-  # never claimed for removal.
-  if ! grep -qxF "$FSTAB_LINE" /etc/fstab 2>/dev/null; then
-    printf '%s\n' "$FSTAB_LINE" >> /etc/fstab
-    manifest_add "FSTAB_LINE=$FSTAB_LINE"
-  fi
-  manifest_add "CREATED_SELFBIND=$RECORDING_PATH"
-  log "Established rshared self-bind on $RECORDING_PATH (persisted to /etc/fstab)"
-fi
+}
+bind_recording_parent
 
 # ── Mount the selected recording drive ─────────────────────────────
 # Deferred to here on purpose: the image is pulled + validated above, so a bad
